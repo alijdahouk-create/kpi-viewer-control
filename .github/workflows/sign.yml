@@ -47,6 +47,7 @@ jobs:
           FROM_SHEET: ${{ github.event_name == 'repository_dispatch' }}
           SHEET_ALL_OFF: ${{ github.event.client_payload.all_off }}
           SHEET_OFF_IDS: ${{ github.event.client_payload.off_ids }}
+          SHEET_PAYLOAD: ${{ toJson(github.event.client_payload) }}
           IN_ALL_OFF: ${{ inputs.all_off }}
           IN_OFF_IDS: ${{ inputs.off_ids }}
           IN_APPROVE: ${{ inputs.approve_ids }}
@@ -66,7 +67,23 @@ jobs:
           all_off, off = bool(prev.get("all_off")), list(prev.get("off") or [])
           allow = prev.get("allow") or []  # allowed copies: only the desktop control panel changes them
           approved, approve_all = set(prev.get("approved") or []), bool(prev.get("approve_all"))
-          if E("FROM_SHEET") == "true":  # the Google Sheet always sends both on/off fields
+          report_url = str(prev.get("report_url") or "")  # where the viewers report themselves (the control sheet)
+          try:
+              P = json.loads(os.environ.get("SHEET_PAYLOAD") or "{}") or {}
+          except Exception:
+              P = {}
+          if E("FROM_SHEET") == "true" and P.get("v") == 2:  # the control sheet: one row per PC it lists
+              all_off, approve_all, off = bool(P.get("all_off")), bool(P.get("approve_all")), set(off)
+              for r in P.get("rows") or []:
+                  i = str(r.get("id") or "").strip().upper()
+                  if not i:
+                      continue
+                  (approved.add if r.get("approved") else approved.discard)(i)
+                  (off.discard if r.get("on", True) else off.add)(i)
+              u = str(P.get("report_url") or "")
+              if u.startswith("https://script.google.com/"):
+                  report_url = u
+          elif E("FROM_SHEET") == "true":  # the old one-tab sheet always sends both on/off fields
               all_off = E("SHEET_ALL_OFF").lower() in ("1", "true", "yes", "on")
               off = ids(E("SHEET_OFF_IDS"))
           else:  # the GitHub "Run workflow" button: blank / "keep as is" leaves a field unchanged
@@ -85,6 +102,8 @@ jobs:
           off, approved = sorted(set(off)), sorted(approved)
           n = {"product": "KPI Viewer", "issued": int(time.time()), "all_off": all_off, "off": off,
                "allow": allow, "approved": approved, "approve_all": approve_all}
+          if report_url:
+              n["report_url"] = report_url
           body = json.dumps(n, sort_keys=True).encode()
           open("kpi_control.json", "wb").write(body)
           open("kpi_control.sig", "w").write(base64.b64encode(key.sign(body)).decode())
