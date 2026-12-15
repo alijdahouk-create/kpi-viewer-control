@@ -1,0 +1,65 @@
+name: Sign KPI Viewer notice
+
+# Triggered by the owner's Google Sheet (via Apps Script -> repository_dispatch). The Google Sheet NEVER signs; it only
+# says what to publish. This Action holds the CLOUD signing key (repo secret KPI_SIGNING_KEY = base64 of the 32 raw seed
+# bytes, from `python kpi_author.py sheetkey`) and produces the signed notice the KPI Viewer copies obey. The owner's
+# offline key and the desktop control panel keep working unchanged - this is just a second, cloud-driven way to switch.
+on:
+  repository_dispatch:
+    types: [kpi-switch]
+  workflow_dispatch:
+    inputs:
+      all_off:
+        description: "Switch ALL PCs off?"
+        type: boolean
+        default: false
+      off_ids:
+        description: "Comma-separated PC IDs to switch off (leave blank for none)"
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: Build and sign the notice
+        env:
+          KPI_SIGNING_KEY: ${{ secrets.KPI_SIGNING_KEY }}
+          ALL_OFF: ${{ github.event.client_payload.all_off || inputs.all_off }}
+          OFF_IDS: ${{ github.event.client_payload.off_ids || inputs.off_ids }}
+        run: |
+          python - <<'PY'
+          import base64, json, os, time
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(os.environ["KPI_SIGNING_KEY"]))
+          all_off = str(os.environ.get("ALL_OFF", "")).strip().lower() in ("1", "true", "yes", "on")
+          off = [x.strip().upper() for x in (os.environ.get("OFF_IDS") or "").replace(";", ",").split(",") if x.strip()]
+          allow, approved, approve_all = [], [], False  # keep the owner's allow + approvals; the Sheet only flips on/off
+          try:
+              prev = json.load(open("kpi_control.json", encoding="utf-8"))
+              allow = prev.get("allow") or []
+              approved = prev.get("approved") or []
+              approve_all = bool(prev.get("approve_all"))
+          except Exception:
+              pass
+          n = {"product": "KPI Viewer", "issued": int(time.time()), "all_off": all_off, "off": off,
+               "allow": allow, "approved": approved, "approve_all": approve_all}
+          body = json.dumps(n, sort_keys=True).encode()
+          open("kpi_control.json", "wb").write(body)
+          open("kpi_control.sig", "w").write(base64.b64encode(key.sign(body)).decode())
+          print("Published notice:", n)
+          PY
+      - name: Commit
+        run: |
+          git config user.name "kpi-killswitch"
+          git config user.email "noreply@github.com"
+          git add kpi_control.json kpi_control.sig
+          git commit -m "KPI Viewer notice (from Google Sheet) $(date -u +%Y-%m-%dT%H:%MZ)" || echo "no change"
+          git push
