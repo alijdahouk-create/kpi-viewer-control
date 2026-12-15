@@ -8,14 +8,26 @@ on:
   repository_dispatch:
     types: [kpi-switch]
   workflow_dispatch:
-    inputs:
+    inputs:  # every field defaults to "keep as it is", so one change never undoes the others
       all_off:
         description: "Switch ALL PCs off?"
-        type: boolean
-        default: false
+        type: choice
+        options: ["keep as is", "no - all on", "yes - all off"]
+        default: "keep as is"
       off_ids:
-        description: "Comma-separated PC IDs to switch off (leave blank for none)"
+        description: "PC IDs switched off, comma-separated (blank = keep as is, none = clear the list)"
         default: ""
+      approve_ids:
+        description: "Approve these PC IDs (comma-separated; blank = none)"
+        default: ""
+      unapprove_ids:
+        description: "Take approval back from these PC IDs (comma-separated; blank = none)"
+        default: ""
+      approve_all:
+        description: "Approve every PC automatically?"
+        type: choice
+        options: ["keep as is", "yes", "no"]
+        default: "keep as is"
 
 permissions:
   contents: write
@@ -32,23 +44,45 @@ jobs:
       - name: Build and sign the notice
         env:
           KPI_SIGNING_KEY: ${{ secrets.KPI_SIGNING_KEY }}
-          ALL_OFF: ${{ github.event.client_payload.all_off || inputs.all_off }}
-          OFF_IDS: ${{ github.event.client_payload.off_ids || inputs.off_ids }}
+          FROM_SHEET: ${{ github.event_name == 'repository_dispatch' }}
+          SHEET_ALL_OFF: ${{ github.event.client_payload.all_off }}
+          SHEET_OFF_IDS: ${{ github.event.client_payload.off_ids }}
+          IN_ALL_OFF: ${{ inputs.all_off }}
+          IN_OFF_IDS: ${{ inputs.off_ids }}
+          IN_APPROVE: ${{ inputs.approve_ids }}
+          IN_UNAPPROVE: ${{ inputs.unapprove_ids }}
+          IN_APPROVE_ALL: ${{ inputs.approve_all }}
         run: |
           python - <<'PY'
           import base64, json, os, time
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
           key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(os.environ["KPI_SIGNING_KEY"]))
-          all_off = str(os.environ.get("ALL_OFF", "")).strip().lower() in ("1", "true", "yes", "on")
-          off = [x.strip().upper() for x in (os.environ.get("OFF_IDS") or "").replace(";", ",").split(",") if x.strip()]
-          allow, approved, approve_all = [], [], False  # keep the owner's allow + approvals; the Sheet only flips on/off
+          ids = lambda s: [x.strip().upper() for x in (s or "").replace(";", ",").split(",") if x.strip()]
+          E = lambda k: str(os.environ.get(k) or "").strip()
           try:
               prev = json.load(open("kpi_control.json", encoding="utf-8"))
-              allow = prev.get("allow") or []
-              approved = prev.get("approved") or []
-              approve_all = bool(prev.get("approve_all"))
           except Exception:
-              pass
+              prev = {}
+          all_off, off = bool(prev.get("all_off")), list(prev.get("off") or [])
+          allow = prev.get("allow") or []  # allowed copies: only the desktop control panel changes them
+          approved, approve_all = set(prev.get("approved") or []), bool(prev.get("approve_all"))
+          if E("FROM_SHEET") == "true":  # the Google Sheet always sends both on/off fields
+              all_off = E("SHEET_ALL_OFF").lower() in ("1", "true", "yes", "on")
+              off = ids(E("SHEET_OFF_IDS"))
+          else:  # the GitHub "Run workflow" button: blank / "keep as is" leaves a field unchanged
+              if E("IN_ALL_OFF").startswith("yes"):
+                  all_off = True
+              elif E("IN_ALL_OFF").startswith("no"):
+                  all_off = False
+              if E("IN_OFF_IDS").lower() == "none":
+                  off = []
+              elif E("IN_OFF_IDS"):
+                  off = ids(E("IN_OFF_IDS"))
+              approved |= set(ids(E("IN_APPROVE")))
+              approved -= set(ids(E("IN_UNAPPROVE")))
+              if E("IN_APPROVE_ALL") in ("yes", "no"):
+                  approve_all = E("IN_APPROVE_ALL") == "yes"
+          off, approved = sorted(set(off)), sorted(approved)
           n = {"product": "KPI Viewer", "issued": int(time.time()), "all_off": all_off, "off": off,
                "allow": allow, "approved": approved, "approve_all": approve_all}
           body = json.dumps(n, sort_keys=True).encode()
